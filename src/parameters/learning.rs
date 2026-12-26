@@ -176,7 +176,8 @@ pub enum EvaluationMetric {
     /// Residual deviance for Gamma regression.
     GammaDeviance,
 
-    /// Negative log likelihood for Tweedie regression (at a specified value of the tweedie_variance_power parameter).
+    /// Negative log likelihood for Tweedie regression, at the variance power of the
+    /// [`RegTweedie`](enum.Objective.html#variant.RegTweedie) objective (`1.5` if it isn't set).
     TweedieLogLoss,
 }
 
@@ -304,7 +305,13 @@ impl LearningTaskParameters {
 
         if let Metrics::Custom(eval_metrics) = &self.eval_metrics {
             for metric in eval_metrics {
-                v.push(("eval_metric".to_owned(), metric.to_string()));
+                let name = match (metric, self.objective) {
+                    // XGBoost only accepts this metric with the variance power in its name
+                    (EvaluationMetric::TweedieLogLoss, Objective::RegTweedie(Some(n))) => format!("{}@{}", metric, n),
+                    (EvaluationMetric::TweedieLogLoss, _) => format!("{}@1.5", metric),
+                    _ => metric.to_string(),
+                };
+                v.push(("eval_metric".to_owned(), name));
             }
         }
 
