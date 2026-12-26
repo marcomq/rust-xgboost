@@ -670,6 +670,9 @@ impl Booster {
     ///
     /// Returns an array of shape (number of samples, number of features + 1, number of features + 1).
     /// The final row and column contain the bias terms.
+    ///
+    /// A multiclass model has one such matrix for each class. They follow each other, so the shape is
+    /// (number of samples, number of classes * (number of features + 1), number of features + 1).
     pub fn predict_interactions(&self, dmat: &DMatrix) -> XGBResult<(Vec<f32>, (usize, usize, usize))> {
         let option_mask = PredictOption::options_as_mask(&[PredictOption::PredictInteractions]);
         let ntree_limit = 0;
@@ -688,8 +691,15 @@ impl Booster {
         let data = copy_output(out_result, out_len as usize);
         let num_rows = dmat.num_rows();
 
-        let dim = (data.len().checked_div(num_rows).unwrap_or(0) as f64).sqrt() as usize;
-        Ok((data, (num_rows, dim, dim)))
+        if data.is_empty() {
+            return Ok((data, (num_rows, 0, 0)));
+        }
+
+        let mut num_features = 0;
+        xgb_call!(xgboost_sys::XGBoosterGetNumFeature(self.handle, &mut num_features))?;
+        let dim = num_features as usize + 1;
+        let num_matrix_rows = data.len() / num_rows / dim;
+        Ok((data, (num_rows, num_matrix_rows, dim)))
     }
 
     /// Get a dump of this model as a string.
@@ -1324,6 +1334,38 @@ mod tests {
     }
 
     #[test]
+    fn predict_interactions_multiclass() {
+        let num_rows = 30;
+        let features: Vec<f32> = (0..num_rows * 2).map(|i| (i * 7 % 30) as f32).collect();
+        let labels: Vec<f32> = (0..num_rows).map(|i| (i % 3) as f32).collect();
+        let mut dmat = DMatrix::from_dense(&features, num_rows).unwrap();
+        dmat.set_labels(&labels).unwrap();
+
+        let learning_params = learning::LearningTaskParametersBuilder::default()
+            .objective(learning::Objective::MultiSoftprob(3))
+            .build()
+            .unwrap();
+        let params = parameters::BoosterParametersBuilder::default()
+            .learning_params(learning_params)
+            .build()
+            .unwrap();
+        let mut booster = Booster::new_with_cached_dmats(&params, &[&dmat]).unwrap();
+        booster.update(&dmat, 0).unwrap();
+
+        let (interactions, shape) = booster.predict_interactions(&dmat).unwrap();
+        assert_eq!(shape, (num_rows, 3 * 3, 3));
+        assert_eq!(interactions.len(), shape.0 * shape.1 * shape.2);
+
+        // every row of a matrix sums to the contribution of that feature to the class
+        let (contributions, _) = booster.predict_contributions(&dmat).unwrap();
+        assert_eq!(contributions.len(), num_rows * 3 * 3);
+        assert!(contributions.iter().any(|c| c.abs() > 0.1));
+        for (row, contribution) in interactions.chunks(shape.2).zip(&contributions) {
+            assert!((row.iter().sum::<f32>() - contribution).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn parse_eval_string() {
         let s = "[0]\ttrain-map@4-:0.5\ttrain-logloss:1.0\ttest-map@4-:0.25\ttest-logloss:0.75";
         let mut metrics = IndexMap::new();
@@ -1348,6 +1390,42 @@ mod tests {
         assert_eq!(metrics["val"]["logloss"], 1.0);
         assert_eq!(metrics["val2"]["logloss"], 2.0);
         assert_eq!(metrics["val"].len(), 1);
+    }
+
+    #[test]
+    fn tweedie_metric_uses_the_variance_power_of_the_objective() {
+        let mut dmat = DMatrix::from_dense(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 6).unwrap();
+        let labels = [0.0, 1.0, 0.5, 2.0, 4.0, 3.0];
+        dmat.set_labels(&labels).unwrap();
+
+        for (objective, power) in [
+            (learning::Objective::RegTweedie(Some(1.3)), 1.3),
+            (learning::Objective::RegTweedie(None), 1.5),
+            (learning::Objective::CountPoisson, 1.5),
+        ] {
+            let learning_params = learning::LearningTaskParametersBuilder::default()
+                .objective(objective)
+                .eval_metrics(learning::Metrics::Custom(vec![
+                    learning::EvaluationMetric::TweedieLogLoss,
+                ]))
+                .build()
+                .unwrap();
+            let params = parameters::BoosterParametersBuilder::default()
+                .learning_params(learning_params)
+                .build()
+                .unwrap();
+            let mut booster = Booster::new_with_cached_dmats(&params, &[&dmat]).unwrap();
+            booster.update(&dmat, 0).unwrap();
+
+            let metrics = booster.evaluate(&dmat).unwrap();
+            let predictions = booster.predict(&dmat).unwrap();
+            let loss: f32 = labels
+                .iter()
+                .zip(&predictions)
+                .map(|(y, p)| p.powf(2.0 - power) / (2.0 - power) - y * p.powf(1.0 - power) / (1.0 - power))
+                .sum();
+            assert!((metrics[&format!("tweedie-nloglik@{power}")] - loss / labels.len() as f32).abs() < 1e-4);
+        }
     }
 
     #[test]
