@@ -46,7 +46,7 @@ impl Error for XGBError {}
 
 impl Display for XGBError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "XGBoost error: {}", &self.desc)
+        write!(f, "XGBoost error: {}", self.desc)
     }
 }
 

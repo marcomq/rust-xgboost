@@ -313,7 +313,7 @@ impl Booster {
     /// Update this Booster's parameters.
     pub fn set_params(&mut self, p: &BoosterParameters) -> XGBResult<()> {
         for (key, value) in p.as_string_pairs() {
-            debug!("Setting parameter: {}={}", &key, &value);
+            debug!("Setting parameter: {}={}", key, value);
             self.set_param(&key, &value)?;
         }
         Ok(())
@@ -777,7 +777,7 @@ impl Booster {
     fn parse_eval_string(eval: &str, evnames: &[&str]) -> IndexMap<String, IndexMap<String, f32>> {
         let mut result: IndexMap<String, IndexMap<String, f32>> = IndexMap::new();
 
-        debug!("Parsing evaluation line: {}", &eval);
+        debug!("Parsing evaluation line: {}", eval);
         for part in eval.split('\t').skip(1) {
             for evname in evnames {
                 if let Some(metric_score) = part.strip_prefix(evname).and_then(|rest| rest.strip_prefix('-')) {
@@ -794,7 +794,7 @@ impl Booster {
             }
         }
 
-        debug!("result: {:?}", &result);
+        debug!("result: {:?}", result);
         result
     }
 }
