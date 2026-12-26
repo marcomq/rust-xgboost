@@ -1351,6 +1351,42 @@ mod tests {
     }
 
     #[test]
+    fn tweedie_metric_uses_the_variance_power_of_the_objective() {
+        let mut dmat = DMatrix::from_dense(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 6).unwrap();
+        let labels = [0.0, 1.0, 0.5, 2.0, 4.0, 3.0];
+        dmat.set_labels(&labels).unwrap();
+
+        for (objective, power) in [
+            (learning::Objective::RegTweedie(Some(1.3)), 1.3),
+            (learning::Objective::RegTweedie(None), 1.5),
+            (learning::Objective::CountPoisson, 1.5),
+        ] {
+            let learning_params = learning::LearningTaskParametersBuilder::default()
+                .objective(objective)
+                .eval_metrics(learning::Metrics::Custom(vec![
+                    learning::EvaluationMetric::TweedieLogLoss,
+                ]))
+                .build()
+                .unwrap();
+            let params = parameters::BoosterParametersBuilder::default()
+                .learning_params(learning_params)
+                .build()
+                .unwrap();
+            let mut booster = Booster::new_with_cached_dmats(&params, &[&dmat]).unwrap();
+            booster.update(&dmat, 0).unwrap();
+
+            let metrics = booster.evaluate(&dmat).unwrap();
+            let predictions = booster.predict(&dmat).unwrap();
+            let loss: f32 = labels
+                .iter()
+                .zip(&predictions)
+                .map(|(y, p)| p.powf(2.0 - power) / (2.0 - power) - y * p.powf(1.0 - power) / (1.0 - power))
+                .sum();
+            assert!((metrics[&format!("tweedie-nloglik@{power}")] - loss / labels.len() as f32).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn predict_on_empty_matrix_returns_empty() {
         let dmat = read_train_matrix().unwrap();
         let mut booster = Booster::new_with_cached_dmats(&BoosterParameters::default(), &[&dmat]).unwrap();
