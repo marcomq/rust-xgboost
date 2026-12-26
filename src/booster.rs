@@ -670,6 +670,9 @@ impl Booster {
     ///
     /// Returns an array of shape (number of samples, number of features + 1, number of features + 1).
     /// The final row and column contain the bias terms.
+    ///
+    /// A multiclass model has one such matrix for each class. They follow each other, so the shape is
+    /// (number of samples, number of classes * (number of features + 1), number of features + 1).
     pub fn predict_interactions(&self, dmat: &DMatrix) -> XGBResult<(Vec<f32>, (usize, usize, usize))> {
         let option_mask = PredictOption::options_as_mask(&[PredictOption::PredictInteractions]);
         let ntree_limit = 0;
@@ -688,8 +691,15 @@ impl Booster {
         let data = copy_output(out_result, out_len as usize);
         let num_rows = dmat.num_rows();
 
-        let dim = (data.len().checked_div(num_rows).unwrap_or(0) as f64).sqrt() as usize;
-        Ok((data, (num_rows, dim, dim)))
+        if data.is_empty() {
+            return Ok((data, (num_rows, 0, 0)));
+        }
+
+        let mut num_features = 0;
+        xgb_call!(xgboost_sys::XGBoosterGetNumFeature(self.handle, &mut num_features))?;
+        let dim = num_features as usize + 1;
+        let num_matrix_rows = data.len() / num_rows / dim;
+        Ok((data, (num_rows, num_matrix_rows, dim)))
     }
 
     /// Get a dump of this model as a string.
@@ -1321,6 +1331,38 @@ mod tests {
         let num_samples = dmat_test.num_rows();
         let num_features = dmat_train.num_cols();
         assert_eq!(shape, (num_samples, num_features + 1, num_features + 1));
+    }
+
+    #[test]
+    fn predict_interactions_multiclass() {
+        let num_rows = 30;
+        let features: Vec<f32> = (0..num_rows * 2).map(|i| (i * 7 % 30) as f32).collect();
+        let labels: Vec<f32> = (0..num_rows).map(|i| (i % 3) as f32).collect();
+        let mut dmat = DMatrix::from_dense(&features, num_rows).unwrap();
+        dmat.set_labels(&labels).unwrap();
+
+        let learning_params = learning::LearningTaskParametersBuilder::default()
+            .objective(learning::Objective::MultiSoftprob(3))
+            .build()
+            .unwrap();
+        let params = parameters::BoosterParametersBuilder::default()
+            .learning_params(learning_params)
+            .build()
+            .unwrap();
+        let mut booster = Booster::new_with_cached_dmats(&params, &[&dmat]).unwrap();
+        booster.update(&dmat, 0).unwrap();
+
+        let (interactions, shape) = booster.predict_interactions(&dmat).unwrap();
+        assert_eq!(shape, (num_rows, 3 * 3, 3));
+        assert_eq!(interactions.len(), shape.0 * shape.1 * shape.2);
+
+        // every row of a matrix sums to the contribution of that feature to the class
+        let (contributions, _) = booster.predict_contributions(&dmat).unwrap();
+        assert_eq!(contributions.len(), num_rows * 3 * 3);
+        assert!(contributions.iter().any(|c| c.abs() > 0.1));
+        for (row, contribution) in interactions.chunks(shape.2).zip(&contributions) {
+            assert!((row.iter().sum::<f32>() - contribution).abs() < 1e-4);
+        }
     }
 
     #[test]
